@@ -11,7 +11,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["*"]
 )
 
 EFFECTS = {
@@ -25,24 +25,41 @@ EFFECTS = {
 
 @app.get("/")
 async def home():
-    return {"status": "SAMNAN AI Voice Studio Backend Running"}
+    return {"status": "SAMNAN AI Voice Studio Running"}
 
 @app.post("/voice")
 async def create_voice(
     text: str = Form(...),
     voice: str = Form("hi-IN-MadhurNeural"),
-    cartoon: str = Form("normal")
+    cartoon: str = Form("normal"),
+    speed: int = Form(0),
+    pitch: int = Form(0)
 ):
+    if not text.strip():
+        return JSONResponse({"error": "Text is empty"}, status_code=400)
+
     if cartoon not in EFFECTS:
         return JSONResponse({"error": "Invalid effect"}, status_code=400)
 
+    if not -50 <= speed <= 100 or not -50 <= pitch <= 50:
+        return JSONResponse({"error": "Invalid speed or pitch"}, status_code=400)
+
     try:
-        communicate = edge_tts.Communicate(text, voice)
+        communicate = edge_tts.Communicate(
+            text.strip(),
+            voice,
+            rate=f"{speed:+d}%",
+            pitch=f"{pitch:+d}Hz"
+        )
+
         audio = b""
 
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
                 audio += chunk["data"]
+
+        if not audio:
+            raise Exception("No audio generated")
 
         if cartoon == "normal":
             return Response(audio, media_type="audio/mpeg")
