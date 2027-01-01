@@ -40,7 +40,7 @@ video_semaphore = asyncio.Semaphore(1)
 JOB_FOLDER = Path(tempfile.gettempdir()) / "samnan_jobs"
 JOB_FOLDER.mkdir(exist_ok=True)
 
-FFMPEG_TIMEOUT = 180
+FFMPEG_TIMEOUT = 600
 
 
 @app.get("/")
