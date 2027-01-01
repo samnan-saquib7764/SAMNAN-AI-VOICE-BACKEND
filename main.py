@@ -232,3 +232,179 @@ async def create_video(
             {"error": str(e)},
             status_code=500
         )
+@app.post("/video-scenes")
+async def create_scene_video(
+    photos: list[UploadFile] = File(...),
+    audios: list[UploadFile] = File(...),
+    aspect: str = Form("9:16")
+):
+    if not photos or len(photos) > 20:
+        return JSONResponse(
+            {"error": "1 se 20 scenes upload karo"},
+            status_code=400
+        )
+
+    if len(photos) != len(audios):
+        return JSONResponse(
+            {"error": "Har scene ke liye ek photo aur ek audio zaroori hai"},
+            status_code=400
+        )
+
+    if aspect not in ["9:16", "16:9"]:
+        return JSONResponse(
+            {"error": "Invalid video size"},
+            status_code=400
+        )
+
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+
+            width, height = (
+                (720, 1280) if aspect == "9:16"
+                else (1280, 720)
+            )
+
+            segments = []
+
+            for i, (photo, audio) in enumerate(zip(photos, audios)):
+
+                image_data = await photo.read()
+                audio_data = await audio.read()
+
+                if not image_data or len(image_data) > 10 * 1024 * 1024:
+                    raise Exception(f"Scene {i+1}: Photo 10 MB se kam honi chahiye")
+
+                if not audio_data or len(audio_data) > 30 * 1024 * 1024:
+                    raise Exception(f"Scene {i+1}: Audio 30 MB se kam honi chahiye")
+
+                image_path = folder / f"image_{i}.jpg"
+                audio_path = folder / f"audio_{i}.mp3"
+                output_path = folder / f"segment_{i}.mp4"
+
+                image_path.write_bytes(image_data)
+                audio_path.write_bytes(audio_data)
+
+                # Audio duration
+                process = await asyncio.create_subprocess_exec(
+                    ffmpeg,
+                    "-i", str(audio_path),
+                    "-f", "null", "-",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+
+                _, error = await process.communicate()
+
+                match = re.search(
+                    r"Duration: (\d+):(\d+):(\d+\.\d+)",
+                    error.decode(errors="replace")
+                )
+
+                if not match:
+                    raise Exception(f"Scene {i+1}: Audio duration nahi mili")
+
+                h, m, s = map(float, match.groups())
+                duration = h * 3600 + m * 60 + s
+
+                if duration <= 0:
+                    raise Exception(f"Scene {i+1}: Invalid audio duration")
+
+                if duration > 300:
+                    raise Exception("Ek scene 5 minute se lamba nahi ho sakta")
+
+                # Photo ko uski audio ke saath video banana
+                command = [
+                    ffmpeg,
+                    "-y",
+                    "-loglevel", "error",
+                    "-loop", "1",
+                    "-framerate", "25",
+                    "-i", str(image_path),
+                    "-i", str(audio_path),
+                    "-vf",
+                    (
+                        f"scale={width}:{height}:"
+                        "force_original_aspect_ratio=decrease,"
+                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+                        "setsar=1,fps=25"
+                    ),
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-c:v", "libx264",
+                    "-preset", "veryfast",
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    "-b:a", "128k",
+                    "-t", str(duration),
+                    "-shortest",
+                    "-movflags", "+faststart",
+                    str(output_path)
+                ]
+
+                process = await asyncio.create_subprocess_exec(
+                    *command,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+
+                _, error = await process.communicate()
+
+                if process.returncode != 0:
+                    raise Exception(
+                        f"Scene {i+1} video error: "
+                        + error.decode(errors="replace")
+                    )
+
+                segments.append(output_path)
+
+            # Total video duration check
+            concat_file = folder / "concat.txt"
+
+            concat_file.write_text(
+                "".join(
+                    f"file '{segment.name}'\n"
+                    for segment in segments
+                )
+            )
+
+            final_video = folder / "final_video.mp4"
+
+            command = [
+                ffmpeg,
+                "-y",
+                "-loglevel", "error",
+                "-f", "concat",
+                "-safe", "0",
+                "-i", str(concat_file),
+                "-c", "copy",
+                "-movflags", "+faststart",
+                str(final_video)
+            ]
+
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+
+            _, error = await process.communicate()
+
+            if process.returncode != 0:
+                raise Exception(error.decode(errors="replace"))
+
+            return Response(
+                final_video.read_bytes(),
+                media_type="video/mp4",
+                headers={
+                    "Content-Disposition":
+                    "attachment; filename=samnan-scene-video.mp4"
+                }
+            )
+
+    except Exception as e:
+        return JSONResponse(
+            {"error": str(e)},
+            status_code=500
+        )
