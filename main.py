@@ -1,6 +1,8 @@
 from fastapi import FastAPI, Form, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, JSONResponse, FileResponse
+from starlette.background import BackgroundTask
+
 import edge_tts
 import imageio_ffmpeg
 import asyncio
@@ -8,7 +10,10 @@ import tempfile
 import re
 import uuid
 import shutil
+import time
+
 from pathlib import Path
+
 
 app = FastAPI(title="SAMNAN AI Voice Studio")
 
@@ -29,18 +34,24 @@ EFFECTS = {
 }
 
 jobs = {}
+
 video_semaphore = asyncio.Semaphore(1)
 
 JOB_FOLDER = Path(tempfile.gettempdir()) / "samnan_jobs"
 JOB_FOLDER.mkdir(exist_ok=True)
 
+FFMPEG_TIMEOUT = 180
+
 
 @app.get("/")
 async def home():
-    return {"status": "SAMNAN AI Voice Studio Running"}
+    return {
+        "status": "SAMNAN AI Voice Studio Running"
+    }
 
 
 # VOICE GENERATOR
+
 @app.post("/voice")
 async def create_voice(
     text: str = Form(...),
@@ -49,22 +60,27 @@ async def create_voice(
     speed: int = Form(0),
     pitch: int = Form(0)
 ):
+
     if not text.strip():
         return JSONResponse(
-            {"error": "Text is empty"}, status_code=400
+            {"error": "Text is empty"},
+            status_code=400
         )
 
     if cartoon not in EFFECTS:
         return JSONResponse(
-            {"error": "Invalid effect"}, status_code=400
+            {"error": "Invalid effect"},
+            status_code=400
         )
 
     if not -50 <= speed <= 100 or not -50 <= pitch <= 50:
         return JSONResponse(
-            {"error": "Invalid speed or pitch"}, status_code=400
+            {"error": "Invalid speed or pitch"},
+            status_code=400
         )
 
     try:
+
         communicate = edge_tts.Communicate(
             text.strip(),
             voice,
@@ -75,6 +91,7 @@ async def create_voice(
         audio = bytearray()
 
         async for chunk in communicate.stream():
+
             if chunk["type"] == "audio":
                 audio.extend(chunk["data"])
 
@@ -84,7 +101,10 @@ async def create_voice(
         audio = bytes(audio)
 
         if cartoon == "normal":
-            return Response(audio, media_type="audio/mpeg")
+            return Response(
+                audio,
+                media_type="audio/mpeg"
+            )
 
         process = await asyncio.create_subprocess_exec(
             imageio_ffmpeg.get_ffmpeg_exe(),
@@ -100,17 +120,25 @@ async def create_voice(
         output, error = await process.communicate(audio)
 
         if process.returncode != 0:
-            raise Exception(error.decode(errors="replace"))
+            raise Exception(
+                error.decode(errors="replace")
+            )
 
-        return Response(output, media_type="audio/mpeg")
+        return Response(
+            output,
+            media_type="audio/mpeg"
+        )
 
     except Exception as e:
+
         return JSONResponse(
-            {"error": str(e)}, status_code=500
+            {"error": str(e)},
+            status_code=500
         )
 
 
 # AUDIO DURATION
+
 async def get_duration(ffmpeg, audio_path):
 
     process = await asyncio.create_subprocess_exec(
@@ -121,7 +149,10 @@ async def get_duration(ffmpeg, audio_path):
         stderr=asyncio.subprocess.PIPE
     )
 
-    _, error = await process.communicate()
+    _, error = await asyncio.wait_for(
+        process.communicate(),
+        timeout=30
+    )
 
     match = re.search(
         r"Duration: (\d+):(\d+):(\d+\.\d+)",
@@ -136,18 +167,121 @@ async def get_duration(ffmpeg, audio_path):
     duration = h * 3600 + m * 60 + s
 
     if duration <= 0 or duration > 300:
-        raise Exception("Audio maximum 5 minute ka hona chahiye")
+        raise Exception(
+            "Audio maximum 5 minute ka hona chahiye"
+        )
 
     return duration
 
 
+# FFMPEG WITH LIVE PROGRESS
+
+async def run_ffmpeg(command, job_id, start, end, duration):
+
+    command = command[:-1] + [
+        "-progress", "pipe:1",
+        "-nostats",
+        command[-1]
+    ]
+
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE
+    )
+
+    stderr_task = asyncio.create_task(
+        process.stderr.read()
+    )
+
+    try:
+
+        while True:
+
+            line = await asyncio.wait_for(
+                process.stdout.readline(),
+                timeout=FFMPEG_TIMEOUT
+            )
+
+            if not line:
+                break
+
+            text_line = line.decode(
+                errors="replace"
+            ).strip()
+
+            if text_line.startswith("out_time_ms="):
+
+                try:
+
+                    microseconds = int(
+                        text_line.split("=")[1]
+                    )
+
+                    seconds = microseconds / 1000000
+
+                    percent = min(
+                        100,
+                        seconds / duration * 100
+                    )
+
+                    progress = int(
+                        start +
+                        (end - start) * percent / 100
+                    )
+
+                    jobs[job_id].update({
+                        "progress": progress,
+                        "message": "Video ban raha hai..."
+                    })
+
+                except (ValueError, ZeroDivisionError):
+                    pass
+
+            if text_line == "progress=end":
+                break
+
+        await asyncio.wait_for(
+            process.wait(),
+            timeout=30
+        )
+
+        error = await stderr_task
+
+        if process.returncode != 0:
+
+            raise Exception(
+                error.decode(errors="replace")
+            )
+
+    except asyncio.TimeoutError:
+
+        process.kill()
+
+        await process.wait()
+
+        raise Exception(
+            "FFmpeg timeout: Video processing 3 minute se zyada atak gayi."
+        )
+
+    except Exception:
+
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+        raise
+
+
 # OLD VIDEO GENERATOR
+
 @app.post("/video")
 async def create_video(
     photos: list[UploadFile] = File(...),
     audio: UploadFile = File(...),
     aspect: str = Form("9:16")
 ):
+
     if not photos or len(photos) > 20:
         return JSONResponse(
             {"error": "1 se 20 photos upload karo"},
@@ -160,9 +294,12 @@ async def create_video(
             status_code=400
         )
 
-    folder = Path(tempfile.mkdtemp(prefix="samnan-old-"))
+    folder = Path(
+        tempfile.mkdtemp(prefix="samnan-old-")
+    )
 
     try:
+
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
 
         audio_path = folder / "voice.mp3"
@@ -178,16 +315,22 @@ async def create_video(
         image_paths = []
 
         for i, photo in enumerate(photos):
+
             data = await photo.read()
 
             if not data or len(data) > 10 * 1024 * 1024:
-                raise Exception("Har photo 10 MB se kam honi chahiye")
+                raise Exception("Photo 10 MB se kam honi chahiye")
 
             path = folder / f"photo{i}.jpg"
+
             path.write_bytes(data)
+
             image_paths.append(path)
 
-        duration = await get_duration(ffmpeg, audio_path)
+        duration = await get_duration(
+            ffmpeg,
+            audio_path
+        )
 
         width, height = (
             (480, 854) if aspect == "9:16"
@@ -196,9 +339,14 @@ async def create_video(
 
         per_photo = duration / len(image_paths)
 
-        command = [ffmpeg, "-y", "-loglevel", "error"]
+        command = [
+            ffmpeg,
+            "-y",
+            "-loglevel", "error"
+        ]
 
         for path in image_paths:
+
             command += [
                 "-loop", "1",
                 "-framerate", "20",
@@ -211,6 +359,7 @@ async def create_video(
         filters = []
 
         for i in range(len(image_paths)):
+
             filters.append(
                 f"[{i}:v]"
                 f"scale={width}:{height}:"
@@ -246,40 +395,60 @@ async def create_video(
         ]
 
         async with video_semaphore:
+
             process = await asyncio.create_subprocess_exec(
                 *command,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
 
-            _, error = await process.communicate()
+            _, error = await asyncio.wait_for(
+                process.communicate(),
+                timeout=FFMPEG_TIMEOUT
+            )
 
         if process.returncode != 0:
-            raise Exception(error.decode(errors="replace"))
+            raise Exception(
+                error.decode(errors="replace")
+            )
 
         return FileResponse(
             str(output_path),
             media_type="video/mp4",
             filename="samnan-video.mp4",
-            background=None
+            background=BackgroundTask(
+                shutil.rmtree,
+                folder,
+                ignore_errors=True
+            )
         )
 
     except Exception as e:
-        shutil.rmtree(folder, ignore_errors=True)
+
+        shutil.rmtree(
+            folder,
+            ignore_errors=True
+        )
 
         return JSONResponse(
-            {"error": str(e)}, status_code=500
+            {"error": str(e)},
+            status_code=500
         )
 
 
 # SAVE UPLOAD DIRECTLY TO DISK
+
 async def save_upload(upload, path, max_size):
 
     size = 0
 
     with open(path, "wb") as file:
+
         while True:
-            chunk = await upload.read(1024 * 1024)
+
+            chunk = await upload.read(
+                1024 * 1024
+            )
 
             if not chunk:
                 break
@@ -287,7 +456,9 @@ async def save_upload(upload, path, max_size):
             size += len(chunk)
 
             if size > max_size:
-                raise Exception("Upload file size limit cross ho gayi")
+                raise Exception(
+                    "Upload file size limit cross ho gayi"
+                )
 
             file.write(chunk)
 
@@ -296,9 +467,17 @@ async def save_upload(upload, path, max_size):
 
 
 # SCENE VIDEO PROCESSOR
-async def process_scene_job(job_id, folder, photo_paths, audio_paths, aspect):
+
+async def process_scene_job(
+    job_id,
+    folder,
+    photo_paths,
+    audio_paths,
+    aspect
+):
 
     try:
+
         async with video_semaphore:
 
             ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
@@ -309,20 +488,27 @@ async def process_scene_job(job_id, folder, photo_paths, audio_paths, aspect):
             )
 
             segments = []
+
             total = len(photo_paths)
 
             for i, (image_path, audio_path) in enumerate(
                 zip(photo_paths, audio_paths)
             ):
 
+                start = int((i / total) * 90)
+                end = int(((i + 1) / total) * 90)
+
                 jobs[job_id].update({
-                    "progress": int((i / total) * 85),
+                    "progress": start,
                     "message": f"Scene {i+1}/{total} तैयार हो रहा है"
                 })
 
                 output_path = folder / f"segment_{i}.mp4"
 
-                duration = await get_duration(ffmpeg, audio_path)
+                duration = await get_duration(
+                    ffmpeg,
+                    audio_path
+                )
 
                 command = [
                     ffmpeg,
@@ -353,29 +539,18 @@ async def process_scene_job(job_id, folder, photo_paths, audio_paths, aspect):
                     str(output_path)
                 ]
 
-                process = await asyncio.create_subprocess_exec(
-                    *command,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE
+                await run_ffmpeg(
+                    command,
+                    job_id,
+                    start,
+                    end,
+                    duration
                 )
-
-                _, error = await process.communicate()
-
-                if process.returncode != 0:
-                    raise Exception(
-                        f"Scene {i+1}: " +
-                        error.decode(errors="replace")
-                    )
 
                 segments.append(output_path)
 
-                jobs[job_id].update({
-                    "progress": int(((i + 1) / total) * 85),
-                    "message": f"Scene {i+1}/{total} तैयार हो गया"
-                })
-
             jobs[job_id].update({
-                "progress": 90,
+                "progress": 92,
                 "message": "Final video join ho raha hai..."
             })
 
@@ -390,7 +565,7 @@ async def process_scene_job(job_id, folder, photo_paths, audio_paths, aspect):
 
             final_video = folder / "final.mp4"
 
-            process = await asyncio.create_subprocess_exec(
+            command = [
                 ffmpeg,
                 "-y",
                 "-loglevel", "error",
@@ -399,15 +574,16 @@ async def process_scene_job(job_id, folder, photo_paths, audio_paths, aspect):
                 "-i", str(concat_file),
                 "-c", "copy",
                 "-movflags", "+faststart",
-                str(final_video),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                str(final_video)
+            ]
+
+            await run_ffmpeg(
+                command,
+                job_id,
+                92,
+                99,
+                1
             )
-
-            _, error = await process.communicate()
-
-            if process.returncode != 0:
-                raise Exception(error.decode(errors="replace"))
 
             jobs[job_id].update({
                 "progress": 100,
@@ -424,7 +600,8 @@ async def process_scene_job(job_id, folder, photo_paths, audio_paths, aspect):
         })
 
 
-# SCENE VIDEO UPLOAD
+# CREATE SCENE VIDEO
+
 @app.post("/video-scenes")
 async def create_scene_video(
     photos: list[UploadFile] = File(...),
@@ -451,15 +628,19 @@ async def create_scene_video(
         )
 
     job_id = str(uuid.uuid4())
+
     folder = JOB_FOLDER / job_id
 
     try:
+
         folder.mkdir(parents=True)
 
         photo_paths = []
         audio_paths = []
 
-        for i, (photo, audio) in enumerate(zip(photos, audios)):
+        for i, (photo, audio) in enumerate(
+            zip(photos, audios)
+        ):
 
             image_path = folder / f"image_{i}.jpg"
             audio_path = folder / f"audio_{i}.mp3"
@@ -499,11 +680,16 @@ async def create_scene_video(
             )
         )
 
-        return {"job_id": job_id}
+        return {
+            "job_id": job_id
+        }
 
     except Exception as e:
 
-        shutil.rmtree(folder, ignore_errors=True)
+        shutil.rmtree(
+            folder,
+            ignore_errors=True
+        )
 
         return JSONResponse(
             {"error": str(e)},
@@ -512,12 +698,14 @@ async def create_scene_video(
 
 
 # VIDEO PROGRESS
+
 @app.get("/video-progress/{job_id}")
 async def video_progress(job_id: str):
 
     job = jobs.get(job_id)
 
     if not job:
+
         return JSONResponse(
             {"error": "Job not found"},
             status_code=404
@@ -530,19 +718,22 @@ async def video_progress(job_id: str):
     }
 
 
-# DOWNLOAD FINAL VIDEO
+# VIDEO DOWNLOAD
+
 @app.get("/video-result/{job_id}")
 async def video_result(job_id: str):
 
     job = jobs.get(job_id)
 
     if not job:
+
         return JSONResponse(
             {"error": "Job not found"},
             status_code=404
         )
 
     if job["status"] != "completed":
+
         return JSONResponse(
             {"error": "Video abhi ready nahi hai"},
             status_code=400
@@ -551,13 +742,21 @@ async def video_result(job_id: str):
     video_path = job.get("video_path")
 
     if not video_path or not Path(video_path).exists():
+
         return JSONResponse(
             {"error": "Video file nahi mili"},
             status_code=404
         )
 
+    folder = Path(video_path).parent
+
     return FileResponse(
         video_path,
         media_type="video/mp4",
-        filename="samnan-video.mp4"
+        filename="samnan-video.mp4",
+        background=BackgroundTask(
+            shutil.rmtree,
+            folder,
+            ignore_errors=True
+        )
     )
